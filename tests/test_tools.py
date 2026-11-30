@@ -47,9 +47,9 @@ test_cases = [
     {
         "name": "查年龄工龄",
         "func": get_employee_age.invoke,
-        "args": {"name": "张丽"},
+        "args": {"name": "黄强"},
         "assert": lambda res: "age" in res and "tenure_years" in res,
-        "desc": "查张丽的年龄和工龄"
+        "desc": "查黄强的年龄和工龄并返回年龄和工龄"
     },
     {
         "name": "查年龄工龄-不存在",
@@ -83,7 +83,7 @@ test_cases = [
         "name": "黄强考勤信息统计",
         "func": get_employee_attendance_history.invoke,
         "args": {"month_state": "2026-10", "name": "黄强"},
-        "assert": lambda res: "status" in res,
+        "assert": lambda res: "name" in res,
         "desc": "返回10月份黄强的考勤情况"
     },
     {

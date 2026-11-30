@@ -9,9 +9,9 @@ from rag.policy_tool import search_policy
 test_cases = [
     {
         "name": "RAG-正常检索",
-        "query": "迟到怎么扣钱？",
+        "query": "加班费怎么算？",
         "expect_fail": False,
-        "desc": "应能检索到具体的考勤制度"
+        "desc": "应能检索到具体的加班制度"
     },
     {
         "name": "RAG-正常检索",

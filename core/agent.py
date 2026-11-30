@@ -80,6 +80,30 @@ memory = MemorySaver()
 graph = builder.compile(checkpointer=memory)
 
 # ================= 6. 测试运行 =================
+
+if __name__ == '__main__':
+    config = {"configurable": {"thread_id": "user_001"}}
+    last_printed_content = None
+
+    while True:
+        user_input = input("\n user: ")
+        if user_input in ["退出", "exit", "quit"]:
+            print("再见！")
+            break
+
+        last_printed_content = None
+        inputs = {"messages": [HumanMessage(content=user_input)]}
+
+        for event in graph.stream(inputs, config=config, stream_mode="values"):
+            last_msg = event["messages"][-1]
+
+            if last_msg.type == "ai" and last_msg.content and last_msg.content != last_printed_content:
+                print(f"agent: {last_msg.content}")
+                last_printed_content = last_msg.content
+
+            if last_msg.type == "ai" and not getattr(last_msg, "tool_calls", None):
+                break
+"""
 if __name__ == '__main__':
     config = {"configurable": {"thread_id": "user_001"}}
 
@@ -112,3 +136,4 @@ if __name__ == '__main__':
             # 只有没有工具调用且有大模型回复时，才打断
             if last_msg.type == "ai" and not getattr(last_msg, "tool_calls", None):
                 break
+"""
