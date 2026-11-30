@@ -80,7 +80,7 @@ memory = MemorySaver()
 graph = builder.compile(checkpointer=memory)
 
 # ================= 6. 测试运行 =================
-
+"""
 if __name__ == '__main__':
     config = {"configurable": {"thread_id": "user_001"}}
     last_printed_content = None
@@ -136,4 +136,3 @@ if __name__ == '__main__':
             # 只有没有工具调用且有大模型回复时，才打断
             if last_msg.type == "ai" and not getattr(last_msg, "tool_calls", None):
                 break
-"""
