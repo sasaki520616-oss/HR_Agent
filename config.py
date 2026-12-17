@@ -5,7 +5,6 @@ from dotenv import load_dotenv, find_dotenv
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FAISS_INDEX_DIR = os.path.join(BASE_DIR, "data", "faiss_index")  # FAISS索引路径
 DOCS_DIR = os.path.join(BASE_DIR, "data", "docs")                # 文档路径
-SYSTEM_PROMPT_PATH = os.path.join(BASE_DIR, "system_prompt.md")  # 系统提示词
 
 load_dotenv(find_dotenv())  # 其他环境配置
 
