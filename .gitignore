@@ -1,0 +1,47 @@
+# 环境变量与密钥
+.env
+.env.*
+!.env.example
+PAT.txt
+
+# 模型与向量索引
+models/
+faiss_index/
+
+# Python 缓存
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.coverage
+.pytest_cache/
+htmlcov/
+
+# 虚拟环境（千万别传这个！）
+venv/
+.venv/
+env/
+ENV/
+
+# PyCharm 配置
+.idea/
+*.iml
+
+# 打包与缓存
+dist/
+build/
+*.egg-info/
+.mypy_cache/
+ruff_cache/
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db
+
+# SQL
+data/sql/
+*.sql.bak
+
+# 压缩包
+*.zip
