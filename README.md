@@ -9,10 +9,17 @@
 ### 1.1 Agent 主流程
 
 - 使用 `ChatOpenAI` 接口调用 DeepSeek 兼容 API。
-- 使用 LangGraph `StateGraph` 管理消息状态和执行流程。
-- Agent 节点调用模型；模型产生工具调用时，路由到 `ToolNode` 执行工具；工具结果返回后再次进入 Agent 节点。
+- 使用 LangGraph `StateGraph` 管理消息状态和执行流程，包含 4 个节点：`planner`、`executor`、`execute_tools`、`step_done`。
+- 流程：`planner → executor ⇄ execute_tools → step_done → END`。
+  - `executor` 保留 ReAct 循环：有工具调用则进入 `execute_tools` 执行后返回 `executor`；无工具调用则进入 `step_done`。
+  - `step_done` 根据 `is_complex` 与游标决定回到 `executor` 继续下一步，或结束本轮（`END`）。
+- `AgentState` 采用**双轨上下文**：
+  - 对话轨：`messages`（使用 `add_messages` reducer，保存对话历史）。
+  - 步骤轨：`plan: list[PlanStep]`（每步含 `step_id` / `goal` / `status` / `result`）、`current_step`（游标）、`is_complex`（分叉开关）。
+  - 两轨不合并；已完成步骤的结果通过 `build_completed_steps_block()` 拼成文本，动态注入 `executor` 的 `{execution_context}` 占位符。
+- 当前 `planner` 为 W1 第一步占位实现（固定 `is_complex=False, plan=[]`，走单步模式，行为等价原 ReAct）；真实规划逻辑在 W1 第二步填实。
+- 启动时分别读取 `prompt/planner.md` 和 `prompt/executor.md` 作为 `planner` 与 `executor` 的提示词。
 - 使用 `MemorySaver` 保存进程内的对话状态，并通过 `thread_id` 区分会话。
-- 启动时读取 `system_prompt.md` 的正文作为 System Prompt。
 
 ### 1.2 MySQL 查询工具
 
@@ -24,7 +31,7 @@
 | `get_employee_info` | 查询员工部门、岗位和直属领导 |
 | `get_employee_contact` | 查询员工电话和邮箱 |
 | `get_employee_age` | 查询员工年龄和工龄 |
-| `get_department_members` | 查询部门在职员工名单，最多展示 20 人 |
+| `get_department_members` | 查询部门在职员工名单 |
 | `get_employee_attendance` | 查询员工指定日期的考勤 |
 | `get_employee_attendance_history` | 查询员工指定月份的考勤汇总 |
 | `get_department_stats` | 查询部门人数、平均/最大/最小年龄、平均工龄和性别分布 |
@@ -32,7 +39,7 @@
 
 部分按姓名查询的员工工具使用 `handle_multiple_matches` 装饰器：先按姓名查找员工；出现重名时返回候选信息；唯一匹配时将工号传给原查询函数。
 
-部门统计由 SQL 聚合完成，不要求模型读取名单后自行计算。部门名单查询使用 `LIMIT 21` 判断是否超过展示上限，并最多返回 20 条。
+部门统计由 SQL 聚合完成，不要求模型读取名单后自行计算。
 
 ### 1.3 写操作申请与人工审批系统 (HITL)
 
@@ -63,7 +70,7 @@
 当前测试流程由 `tests/` 下的两个文件组成：
 
 1. `test_rag.py`：验证向量检索能否召回正确的制度文档，以及验证**相似度阈值过滤（Threshold Filtering）**能否成功拦截无关问题。
-2. `test_tools.py`：验证 MySQL 查询工具的正确性、重名处理逻辑、防注入截断逻辑，以及 AST 安全求值的恶意代码拦截。
+2. `test_tools.py`：验证 MySQL 查询工具的正确性、重名处理逻辑、以及 AST 安全求值的恶意代码拦截。
 
 
 ## 2. 项目目录
@@ -72,6 +79,13 @@
 HR_Agent/
 ├── core/
 │   └── agent.py             # LangGraph Agent 主程序
+├── prompt/
+│   ├── executor.md             # agent执行提示词
+│   └── planner.md              # 步骤规划提示词
+├── rag/
+│   ├── build_index.py          # 文档加载、切分、向量化和 FAISS 索引构建
+│   ├── embedding_server.py     # BGE-M3 FastAPI Embedding 服务
+│   └── policy_tool.py          # FAISS 制度检索工具
 ├── tests/
 │   ├── test_rag.py             # RAG 检索层测试
 │   └── test_tools.py           # 工具层测试
@@ -83,12 +97,7 @@ HR_Agent/
 │   ├── review_service.py       # 人工审批终端（状态流转，支持 HOLD 挂起）
 │   ├── execute_service.py      # 后台执行器（乐观锁抢单，事务更新）
 │   └── db_handlers.py          # 策略模式处理函数（具体业务 SQL 隔离）
-├── rag/
-│   ├── build_index.py          # 文档加载、切分、向量化和 FAISS 索引构建
-│   ├── embedding_server.py     # BGE-M3 FastAPI Embedding 服务
-│   └── policy_tool.py          # FAISS 制度检索工具
 ├── config.py                   # 环境变量和路径配置
-├── system_prompt.md            # Agent 系统提示词
 ├── requirements.txt            # Python 依赖
 └── README.md
 ```

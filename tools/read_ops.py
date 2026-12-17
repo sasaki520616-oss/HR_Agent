@@ -113,7 +113,7 @@ def get_employee_age(name: str = None, employee_no: str = None):
 
 @tool
 def get_department_members(dept_name: str):
-    """查询部门成员名单。最多返回 20 人；超过 20 人返回 partial_success 并提示截断。"""
+    """查询部门成员名单"""
     conn = get_connection()
     cur = conn.cursor(dictionary=True)
     try:
@@ -130,19 +130,12 @@ def get_department_members(dept_name: str):
         from employees e
         join departments d on e.department_id = d.id
         where d.dept_name = %s and e.status = 'active'
-        limit 21
         """, (dept_name,))
         recs = cur.fetchall()
 
         if not recs:
             return {"status": "empty", "message": f"部门 '{dept_name}' 存在，但目前无在职员工。"}
 
-        if len(recs) == 21:
-            return {
-                "status": "partial_success",
-                "message": "数据量较大，这里仅展示前20名员工名单。",
-                "data": recs[:20]
-            }
         return {"status": "success", "data": recs}
     finally:
         cur.close()
