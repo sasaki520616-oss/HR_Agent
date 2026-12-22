@@ -7,12 +7,13 @@ load_dotenv(find_dotenv())
 
 from config import LLM_CONFIG
 from langchain_openai import ChatOpenAI
-from typing import TypedDict, Annotated
+from typing import TypedDict, Annotated, Literal
 from langgraph.graph import StateGraph, START, END
 from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.prebuilt import ToolNode
 from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic import BaseModel, Field
 
 from tools.read_ops import db_tools
 from tools.write_ops import write_tools
@@ -26,16 +27,35 @@ with open(os.path.join(_prompt_dir, "planner.md"), "r", encoding="utf-8") as f:
     planner_prompt_text = f.read()
 with open(os.path.join(_prompt_dir, "executor.md"), "r", encoding="utf-8") as f:
     executor_prompt_text = f.read()
+with open(os.path.join(_prompt_dir, "reflector.md"), "r", encoding="utf-8") as f:
+    reflector_prompt_text = f.read()
 
 # =============== 2. 初始化 LLM =================
 llm = ChatOpenAI(
     model=LLM_CONFIG["model"],
     api_key=LLM_CONFIG["api_key"],
     base_url=LLM_CONFIG["base_url"],
-    temperature=0.1
+    temperature=0.1,
+    extra_body={"thinking": {"type": "disabled"}}
 )
 all_tools = db_tools + write_tools + [search_policy]
 llm_with_tools = llm.bind_tools(all_tools)
+
+class PlanOutput(BaseModel):
+    is_complex: bool = Field(description="问题是否需要拆成多步执行")
+    steps: list[str] = Field(default_factory=list, description="每步的目标描述；简单问题为空列表")
+
+class ReflectionResult(BaseModel):
+    passed : bool = Field(description="本步产出是否合格")
+    action: Literal["continue", "retry", "replan", "suspend"] = Field(
+        description="下一步动作：continue=通过继续 / retry=重试本步 / replan=重规划 / suspend=挂起等用户"
+    )
+    reason: str = Field(description="判断理由，简短一句话")
+
+planner_llm = llm.with_structured_output(PlanOutput)
+reflector_llm = llm.with_structured_output(ReflectionResult)
+
+MAX_RETRY = 2       # 最大重试次数
 
 
 # ================= 3. 定义 State =================
@@ -45,12 +65,13 @@ class PlanStep(TypedDict):
     status: str          # "pending" | "running" | "done" | "failed"
     result: str | None
 
-
 class AgentState(TypedDict):
-    messages: Annotated[list, add_messages]   # 对话轨
-    plan: list[PlanStep]                       # 步骤轨
-    current_step: int
-    is_complex: bool
+    messages: Annotated[list, add_messages]     # 对话轨
+    plan: list[PlanStep]                        # 步骤轨
+    current_step: int                           # 当前步骤
+    is_complex: bool                            # 问题是否复杂
+    reflection: ReflectionResult | None         # 是否检查
+    retry_count: int                            # 重试次数
 
 
 # =============== 4. 注入块辅助函数（双轨制：只读 plan） =================
@@ -83,19 +104,72 @@ def build_execution_context(state: AgentState) -> str:
 
 # ================= 5. 节点定义 =================
 def planner(state: AgentState):
-    """W1 占位：固定单步模式。W2 改为读 messages + 调 LLM 真实规划。"""
-    return {"is_complex": False, "plan": [], "current_step": 0}
+    """
+    规划节点：判断问题复杂/简单；复杂时拆出 plan 步骤列表。
+    单步模式返回空 plan，多步模式返回 PlanStep 列表。
+    """
+    user_query = state["messages"][-1].content
+    plan_out = planner_llm.invoke([
+        SystemMessage(content=planner_prompt_text),
+        HumanMessage(content=user_query),
+    ])
+    if not plan_out.is_complex or not plan_out.steps:
+        return {"is_complex": False, "plan": [], "current_step": 0, "retry_count": 0}
+    plan = [
+        {"step_id": i, "goal": g, "status": "pending", "result": None}
+        for i, g in enumerate(plan_out.steps)
+    ]
+    print(plan)                 # 调试使用
+    return {"is_complex": True, "plan": plan, "current_step": 0, "retry_count": 0}
 
 
 def executor(state: AgentState):
+    """
+    执行节点：注入当前步上下文后调用模型执行当前目标。
+    产出工具调用或当前步结论，追加到 messages。
+    """
     ctx = build_execution_context(state)
     sys_prompt = executor_prompt_text.replace("{execution_context}", ctx)
     messages_with_system = [SystemMessage(content=sys_prompt)] + state["messages"]
     response = llm_with_tools.invoke(messages_with_system)
     return {"messages": [response]}
 
+def reflector(state: AgentState):
+    """
+    质检节点：检查 executor 当前步的产出是否满足当前 goal。
+    单步模式直接放行；多步模式调用 reflector_llm 做结构化判定。
+    """
+    if not state["is_complex"] or not state["plan"]:
+        return {
+            "reflection": ReflectionResult(passed=True, action="continue", reason="单步模式，暂不质检"),
+            "retry_count": state["retry_count"],
+        }
+
+    current_step = state["current_step"]
+    current_goal = state["plan"][current_step]["goal"]
+    executor_output = state["messages"][-1].content
+    completed_steps_block = build_completed_steps_block(state["plan"], current_step)
+
+    review_context = (
+        f"当前步骤：step {current_step}，目标：{current_goal}\n\n"
+        f"# executor 本步产出\n{executor_output}\n\n"
+        f"# 已完成步骤的结果\n{completed_steps_block}"
+    )
+
+    reflection_result = reflector_llm.invoke([
+        SystemMessage(content=reflector_prompt_text),
+        HumanMessage(content=review_context),
+    ])
+
+    updated_retry_count = (state["retry_count"] + 1 if reflection_result.action == "retry" else state["retry_count"])
+    print(reflection_result,updated_retry_count)            # 调试使用
+    return {"reflection": reflection_result,"retry_count": updated_retry_count,}
 
 def step_done(state: AgentState):
+    """
+    步骤收尾节点：多步模式下标记当前步 done、写入 result、推进游标。
+    单步模式直接空返回。
+    """
     if not state['is_complex']:
         return {}
     plan = [dict(s) for s in state['plan']]
@@ -104,7 +178,7 @@ def step_done(state: AgentState):
         last_msg  = state["messages"][-1]
         plan[cur]["status"] = "done"
         plan[cur]["result"] = last_msg.content if hasattr(last_msg , "content") else ""
-    return {"plan": plan, "current_step": cur + 1}
+    return {"plan": plan, "current_step": cur + 1, "retry_count": 0}
 
 
 # ================= 6. 路由 =================
@@ -113,6 +187,9 @@ def route_after_executor(state: AgentState):
     if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
         return "execute_tools"
     return "step_done"
+
+def route_after_reflector(state:AgentState):
+
 
 
 def route_after_step_done(state: AgentState):
@@ -130,6 +207,7 @@ builder = StateGraph(AgentState)
 
 builder.add_node("planner", planner)
 builder.add_node("executor", executor)
+builder.add_node("reflector", reflector)
 builder.add_node("execute_tools", ToolNode(all_tools))
 builder.add_node("step_done", step_done)
 
@@ -162,11 +240,18 @@ if __name__ == '__main__':
         inputs = {"messages": [HumanMessage(content=user_input)]}
         for event in graph.stream(inputs, config=config, stream_mode="values"):
             last_msg = event["messages"][-1]
-            print(f"\n--- [调试] 节点类型: {last_msg.type} ---")
+            print(
+                f"\n--- [调试] 消息类型: {last_msg.type} | "
+                f"is_complex={event['is_complex']} | "
+                f"current_step={event['current_step']} ---"
+            )
+            print(f"[plan] {event['plan']}")
+
             if last_msg.type == "ai":
                 if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
                     print(f"Agent 发起了工具调用: {last_msg.tool_calls}")
             elif last_msg.type == "tool":
                 print(f"工具 {last_msg.name} 返回: {last_msg.content}")
+
             if last_msg.type == "ai" and last_msg.content:
                 print(f"\n Agent: {last_msg.content}")
