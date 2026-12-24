@@ -62,7 +62,7 @@ MAX_RETRY = 2       # 最大重试次数
 class PlanStep(TypedDict):
     step_id: int
     goal: str
-    status: str          # "pending" | "running" | "done" | "failed"
+    status: str          # "pending" | "running" | "done" | "failed" | "replan"
     result: str | None
 
 class AgentState(TypedDict):
@@ -104,10 +104,6 @@ def build_execution_context(state: AgentState) -> str:
 
 # ================= 5. 节点定义 =================
 def planner(state: AgentState):
-    """
-    规划节点：判断问题复杂/简单；复杂时拆出 plan 步骤列表。
-    单步模式返回空 plan，多步模式返回 PlanStep 列表。
-    """
     user_query = state["messages"][-1].content
     plan_out = planner_llm.invoke([
         SystemMessage(content=planner_prompt_text),
@@ -124,10 +120,6 @@ def planner(state: AgentState):
 
 
 def executor(state: AgentState):
-    """
-    执行节点：注入当前步上下文后调用模型执行当前目标。
-    产出工具调用或当前步结论，追加到 messages。
-    """
     ctx = build_execution_context(state)
     sys_prompt = executor_prompt_text.replace("{execution_context}", ctx)
     messages_with_system = [SystemMessage(content=sys_prompt)] + state["messages"]
@@ -135,10 +127,6 @@ def executor(state: AgentState):
     return {"messages": [response]}
 
 def reflector(state: AgentState):
-    """
-    质检节点：检查 executor 当前步的产出是否满足当前 goal。
-    单步模式直接放行；多步模式调用 reflector_llm 做结构化判定。
-    """
     if not state["is_complex"] or not state["plan"]:
         return {
             "reflection": ReflectionResult(passed=True, action="continue", reason="单步模式，暂不质检"),
@@ -166,41 +154,56 @@ def reflector(state: AgentState):
     return {"reflection": reflection_result,"retry_count": updated_retry_count,}
 
 def step_done(state: AgentState):
-    """
-    步骤收尾节点：多步模式下标记当前步 done、写入 result、推进游标。
-    单步模式直接空返回。
-    """
-    if not state['is_complex']:
+    if not state["is_complex"]:
         return {}
-    plan = [dict(s) for s in state['plan']]
-    cur = state['current_step']
-    if cur < len(plan):
-        last_msg  = state["messages"][-1]
-        plan[cur]["status"] = "done"
-        plan[cur]["result"] = last_msg.content if hasattr(last_msg , "content") else ""
-    return {"plan": plan, "current_step": cur + 1, "retry_count": 0}
+    plan = [dict(s) for s in state["plan"]]
+    cur = state["current_step"]
+    action = state["reflection"].action
 
+    if action == "continue":
+        last_msg = state["messages"][-1]
+        plan[cur]["status"] = "done"
+        plan[cur]["result"] = last_msg.content if hasattr(last_msg, "content") else ""
+        return {"plan": plan, "current_step": cur + 1, "retry_count": 0}
+    if action == "retry":
+        if state["retry_count"] >= MAX_RETRY:
+            plan[cur]["status"] = "failed"
+            return {"plan": plan}
+        return {}  # 未超限，游标不动，回 executor 重试
+    if action == "suspend":
+        return {}  # 挂起，游标不动，路由去 END
+    if action == "replan":
+        plan[cur]["status"] = "replan"
+        return {"plan": plan}
 
 # ================= 6. 路由 =================
 def route_after_executor(state: AgentState):
     last_msg = state["messages"][-1]
     if hasattr(last_msg, "tool_calls") and last_msg.tool_calls:
         return "execute_tools"
-    return "step_done"
+    return "reflector"
 
 def route_after_reflector(state:AgentState):
-
-
+    if state["reflection"].action == "replan":
+        return "replanner"
+    return "step_done"
 
 def route_after_step_done(state: AgentState):
-    if not state['is_complex']:
+    if not state["is_complex"]:
         return "end"
-    plan = state['plan']
-    cur = state['current_step']
-    if cur < len(plan):
+    action = state["reflection"].action
+    if action == "suspend":
+        return "end"
+    if action == "retry":
+        if state["retry_count"] >= MAX_RETRY:
+            return "end"
         return "executor"
-    return "end"
-
+    if action == "continue":
+        if state["current_step"] < len(state["plan"]):
+            return "executor"
+        return "end"
+    if action == "replan":
+        return "replanner"
 
 # ================= 7. 建图 ===================
 builder = StateGraph(AgentState)
@@ -210,20 +213,25 @@ builder.add_node("executor", executor)
 builder.add_node("reflector", reflector)
 builder.add_node("execute_tools", ToolNode(all_tools))
 builder.add_node("step_done", step_done)
+builder.add_node("replanner",replanner)
 
 builder.add_edge(START, "planner")
 builder.add_edge("planner", "executor")
 builder.add_conditional_edges(
     "executor",
     route_after_executor,
-    {"execute_tools": "execute_tools", "step_done": "step_done"}
+    {"execute_tools": "execute_tools", "reflector": "reflector"}
 )
 builder.add_edge("execute_tools", "executor")
 builder.add_conditional_edges(
+    "reflector",
+    route_after_reflector,
+    {"step_done": "step_done", "replanner": "replanner"}  # 还没写replanner 图结构先弄好
+)
+builder.add_conditional_edges(
     "step_done",
     route_after_step_done,
-    {"executor": "executor", "end": END}
-)
+    {"executor":"executor", "end":END})
 
 memory = MemorySaver()
 graph = builder.compile(checkpointer=memory)
