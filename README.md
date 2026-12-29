@@ -13,7 +13,7 @@
 - 流程：
   - `START → planner → executor ⇄ execute_tools → reflector → step_done`
   - `reflector` 根据质检结果分流：`continue` 去 `step_done` 正常推进；`retry` 回到 `executor` 重试本步（受 `MAX_RETRY` 重试保护限制）；`suspend` 挂起结束等待用户；`replan` 进入 `replanner` 重排剩余步骤后回 `executor`。
-  - `step_done` 根据 `is_complex` 与游标决定回到 `executor` 继续下一步或结束本轮（`END`）。
+  - `step_done` 按 `reflection.action` 与 `retry_count` 收尾：`continue` 标 `done`/写 `result`/推进游标/清零重试；`retry` 未超限空返，超限标 `failed`；`suspend` 空返；随后路由按 `action`、`retry_count` 与 `current_step < len(plan)` 决定回 `executor` 继续下一步或 `END`。
 - **任务规划（Plan-and-Execute 混合模式）**：
   - `planner` 调用结构化输出 LLM（`PlanOutput`）判断问题复杂/简单；复杂问题拆出 `plan: list[PlanStep]`（最后一步为“汇总”纯推理步）。
   - `executor` 多步模式下按“当前步骤 goal + 本步工具往来”裁剪输入，避免看到完整用户问题导致越权；单步模式保留原 ReAct 行为。
