@@ -7,7 +7,7 @@
 - 原用户问题
 - 当前计划（plan，含每步 goal / status / result）
 - 失败步（current_step 的 goal）
-- reflector 的失败原因（reason
+- reflector 的失败原因（reason)
 
 # 重规划规则
 1. 只输出**从当前失败步开始**的剩余步骤 goal 列表，不包含已完成步骤，也不重写已完成步骤。

@@ -8,17 +8,24 @@
 
 ### 1.1 Agent 主流程
 
-- 使用 `ChatOpenAI` 接口调用 DeepSeek 兼容 API。
-- 使用 LangGraph `StateGraph` 管理消息状态和执行流程，包含 4 个节点：`planner`、`executor`、`execute_tools`、`step_done`。
-- 流程：`planner → executor ⇄ execute_tools → step_done → END`。
-  - `executor` 保留 ReAct 循环：有工具调用则进入 `execute_tools` 执行后返回 `executor`；无工具调用则进入 `step_done`。
-  - `step_done` 根据 `is_complex` 与游标决定回到 `executor` 继续下一步，或结束本轮（`END`）。
+- 使用 `ChatOpenAI` 接口调用 DeepSeek 兼容 API（关闭思考模式）。
+- 使用 LangGraph `StateGraph` 管理状态和执行流程，包含 6 个节点：`planner`、`executor`、`execute_tools`、`reflector`、`replanner`、`step_done`。
+- 流程：
+  - `START → planner → executor ⇄ execute_tools → reflector → step_done`
+  - `reflector` 根据质检结果分流：`continue` 去 `step_done` 正常推进；`retry` 回到 `executor` 重试本步（受 `MAX_RETRY` 重试保护限制）；`suspend` 挂起结束等待用户；`replan` 进入 `replanner` 重排剩余步骤后回 `executor`。
+  - `step_done` 根据 `is_complex` 与游标决定回到 `executor` 继续下一步或结束本轮（`END`）。
+- **任务规划（Plan-and-Execute 混合模式）**：
+  - `planner` 调用结构化输出 LLM（`PlanOutput`）判断问题复杂/简单；复杂问题拆出 `plan: list[PlanStep]`（最后一步为“汇总”纯推理步）。
+  - `executor` 多步模式下按“当前步骤 goal + 本步工具往来”裁剪输入，避免看到完整用户问题导致越权；单步模式保留原 ReAct 行为。
+- **质检与纠错（Reflection）**：
+  - `reflector` 调用结构化输出 LLM（`ReflectionResult`）检查当前步产出是否满足 goal（四维度：目标达成 / 越权 / 追问挂起 / 工具异常），输出 `passed`、`action`、`reason`。单步模式暂不质检直接放行。
+  - 重试保护：`retry_count` 达到 `MAX_RETRY` 后标记 `failed` 结束，防死循环。
+  - `replanner` 调用结构化输出 LLM（`ReplanOutput`），根据失败原因重排剩余步骤（保留已完成步骤），并重置 `retry_count`。
 - `AgentState` 采用**双轨上下文**：
   - 对话轨：`messages`（使用 `add_messages` reducer，保存对话历史）。
-  - 步骤轨：`plan: list[PlanStep]`（每步含 `step_id` / `goal` / `status` / `result`）、`current_step`（游标）、`is_complex`（分叉开关）。
+  - 步骤轨：`plan: list[PlanStep]`（每步含 `step_id` / `goal` / `status` / `result`）、`current_step`（游标）、`is_complex`（分叉开关）、`reflection`（质检结果 dict）、`retry_count`（重试计数）。
   - 两轨不合并；已完成步骤的结果通过 `build_completed_steps_block()` 拼成文本，动态注入 `executor` 的 `{execution_context}` 占位符。
-- 当前 `planner` 为 W1 第一步占位实现（固定 `is_complex=False, plan=[]`，走单步模式，行为等价原 ReAct）；真实规划逻辑在 W1 第二步填实。
-- 启动时分别读取 `prompt/planner.md` 和 `prompt/executor.md` 作为 `planner` 与 `executor` 的提示词。
+- 启动时分别读取 `prompt/planner.md`、`prompt/executor.md`、`prompt/reflector.md`、`prompt/replanner.md` 作为对应节点提示词。
 - 使用 `MemorySaver` 保存进程内的对话状态，并通过 `thread_id` 区分会话。
 
 ### 1.2 MySQL 查询工具
@@ -65,12 +72,14 @@
 
 当前检索使用 `similarity_search_with_score()`，代码中没有实现 BM25 与向量检索的双路召回。当前 Embedding 服务只返回 BGE-M3 的 dense 向量。
 
-### 1.5 工具测试
+### 1.5 测试与验证
 
-当前测试流程由 `tests/` 下的两个文件组成：
+`tests/` 下的现有测试文件：
 
-1. `test_rag.py`：验证向量检索能否召回正确的制度文档，以及验证**相似度阈值过滤（Threshold Filtering）**能否成功拦截无关问题。
-2. `test_tools.py`：验证 MySQL 查询工具的正确性、重名处理逻辑、以及 AST 安全求值的恶意代码拦截。
+1. `test_rag.py`：验证向量检索能否召回正确的制度文档，以及**相似度阈值过滤（Threshold Filtering）**能否成功拦截无关问题。
+2. `test_tools.py`：验证 MySQL 查询工具的正确性、重名处理逻辑，以及 AST 安全求值的恶意代码拦截。
+
+W1/W2 的 Agent 流程（规划 / 质检 / 重试 / 挂起）当前通过 `python -m core.agent` 的真实样本手工验证，覆盖简单单步、多跳多步、重名挂起、越权重试、跨源（SQL + RAG）等场景；尚未固化为自动化单元测试。
 
 
 ## 2. 项目目录
@@ -80,8 +89,10 @@ HR_Agent/
 ├── core/
 │   └── agent.py             # LangGraph Agent 主程序
 ├── prompt/
-│   ├── executor.md             # agent执行提示词
-│   └── planner.md              # 步骤规划提示词
+│   ├── executor.md             # 执行器提示词模板
+│   ├── planner.md              # 任务规划提示词
+│   ├── reflector.md            # 质检节点提示词
+│   └── replanner.md            # 重规划节点提示词
 ├── rag/
 │   ├── build_index.py          # 文档加载、切分、向量化和 FAISS 索引构建
 │   ├── embedding_server.py     # BGE-M3 FastAPI Embedding 服务
@@ -205,6 +216,11 @@ python -m tests.test_rag
 - **RAG** 尚未实现 BM25 与向量检索双路召回及融合排序。
 - **MemorySaver** 是存在于内存的短期记忆模块，并发能力差，可能导致内存爆炸，未实现持久化存储机制。
 - **FAISS** 加载使用 `allow_dangerous_deserialization=True`，只应加载可信来源、自己构建的本地索引文件。
+- **挂起后续接**：`suspend → END` 后用户回复会从 `START → planner` 重新规划，原 plan 被覆盖，尚未实现“识别挂起态并跳过 planner 续接 executor”。
+- **单步模式质检**：当前单步模式 reflector 直接放行不质检，待评测单步错误率后再决定是否启用。
+- **replanner 自然触发验证**：`replan` 路径已实现并接入图，但缺少自然触发用例的实测验证。
+- **重名装饰器与多步消歧**：`handle_multiple_matches` 遇重名直接返回候选要求用户确认；多步场景下可利用已完成步骤的部门等上下文自动消歧，暂未实现。
+- **Agent 自动化测试**：`planner` / `reflector` 等节点的单元测试与评估集尚未固化。
 
 ## 6. 安全与使用边界
 

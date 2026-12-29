@@ -25,6 +25,8 @@ _prompt_dir = os.path.join(root_dir, "prompt")
 
 with open(os.path.join(_prompt_dir, "planner.md"), "r", encoding="utf-8") as f:
     planner_prompt_text = f.read()
+with open(os.path.join(_prompt_dir, "replanner.md"), "r", encoding="utf-8") as f:
+    replanner_prompt_text = f.read()
 with open(os.path.join(_prompt_dir, "executor.md"), "r", encoding="utf-8") as f:
     executor_prompt_text = f.read()
 with open(os.path.join(_prompt_dir, "reflector.md"), "r", encoding="utf-8") as f:
@@ -46,6 +48,8 @@ class PlanOutput(BaseModel):
     is_complex: bool = Field(description="问题是否需要拆成多步执行")
     steps: list[str] = Field(default_factory=list, description="每步的目标描述；简单问题为空列表")
 
+class ReplanOutput(BaseModel):
+    steps: list[str] = Field(description="从当前失败步开始的剩余步骤 goal 列表")
 
 class ReflectionResult(BaseModel):
     passed: bool = Field(description="本步产出是否合格")
@@ -56,6 +60,7 @@ class ReflectionResult(BaseModel):
 
 
 planner_llm = llm.with_structured_output(PlanOutput)
+replanner_llm = llm.with_structured_output(ReplanOutput)
 reflector_llm = llm.with_structured_output(ReflectionResult)
 
 MAX_RETRY = 2  # 最大重试次数
@@ -141,6 +146,34 @@ def executor(state: AgentState):
     response = llm_with_tools.invoke(llm_input)
     return {"messages": [response]}
 
+def replanner(state: AgentState):
+    msg = state["messages"][-1]
+    plan = state["plan"]
+    current_step = state["current_step"]
+    current_goal = plan[current_step]["goal"]
+    reason = state["reflection"]["reason"]
+
+    review_context = (
+        f"原用户问题： {msg}\n\n"
+        f"当前规划： {plan}\n\n"
+        f"失败步的 goal: \n{current_goal}\n\n"
+        f"失败的原因： {reason}"
+    )
+
+    replan_result = replanner_llm.invoke([
+        SystemMessage(content=replanner_prompt_text),
+        HumanMessage(content=review_context),
+    ]).model_dump()
+
+    done_step = [s for s in state["plan"] if s["step_id"] < current_step]
+    new_remaining_steps = [
+        {"step_id": current_step + i, "goal": g, "status": "pending", "result": None}
+        for i, g in enumerate(replan_result["steps"])
+    ]
+    new_plan = done_step + new_remaining_steps
+
+    return {"plan": new_plan, "current_step": current_step, "retry_count": 0}
+
 
 def reflector(state: AgentState):
     if not state["is_complex"] or not state["plan"]:
@@ -197,9 +230,6 @@ def step_done(state: AgentState):
         return {}
     if action == "suspend":
         return {}
-    if action == "replan":
-        plan[cur]["status"] = "replan"
-        return {"plan": plan}
 
 
 # ================= 6. 路由 =================
@@ -212,7 +242,7 @@ def route_after_executor(state: AgentState):
 
 def route_after_reflector(state: AgentState):
     if state["reflection"]["action"] == "replan":
-        return "planner"
+        return "replanner"
     return "step_done"
 
 
@@ -230,7 +260,6 @@ def route_after_step_done(state: AgentState):
         if state["current_step"] < len(state["plan"]):
             return "executor"
         return "end"
-    return "end"
 
 
 # ================= 7. 建图 ===================
@@ -239,6 +268,7 @@ builder = StateGraph(AgentState)
 builder.add_node("planner", planner)
 builder.add_node("executor", executor)
 builder.add_node("reflector", reflector)
+builder.add_node("replanner", replanner)
 builder.add_node("execute_tools", ToolNode(all_tools))
 builder.add_node("step_done", step_done)
 
@@ -253,8 +283,9 @@ builder.add_edge("execute_tools", "executor")
 builder.add_conditional_edges(
     "reflector",
     route_after_reflector,
-    {"step_done": "step_done", "planner": "planner"}
+    {"step_done": "step_done", "replanner": "replanner"}
 )
+builder.add_edge("replanner","executor")
 builder.add_conditional_edges(
     "step_done",
     route_after_step_done,
